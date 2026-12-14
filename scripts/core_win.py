@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -508,7 +509,17 @@ def assert_writable(res_dir: Path, rel_files: list[str], *, take_ownership: bool
         )
 
 
-def run_ast_patcher(res_dir: Path, locale_dir: Path, *, dry_run: bool) -> dict[str, Any]:
+def log(message: str = "") -> None:
+    print(message, flush=True)
+
+
+def run_ast_patcher(
+    res_dir: Path,
+    locale_dir: Path,
+    *,
+    dry_run: bool,
+    label: str | None = None,
+) -> dict[str, Any]:
     node_bin = shutil.which("node")
     if not node_bin:
         raise RaycastPatchError("Node.js (`node`) is required on PATH to run the AST localization patcher.")
@@ -526,11 +537,23 @@ def run_ast_patcher(res_dir: Path, locale_dir: Path, *, dry_run: bool) -> dict[s
     ]
     if dry_run:
         cmd.append("--dry-run")
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+
+    if label:
+        log(f"{label} ...")
+    started = time.monotonic()
+    # stderr is inherited on purpose: the patcher reports progress there, and a
+    # silent multi-minute run is indistinguishable from a hang.
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None, text=True, errors="replace")
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-        raise RaycastPatchError(f"AST patcher failed: {detail}")
-    return json.loads(proc.stdout)
+        raise RaycastPatchError(
+            f"AST patcher failed (exit {proc.returncode}). See the messages above for the failing bundle."
+        )
+    if label:
+        log(f"{label} done in {time.monotonic() - started:.1f}s")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        raise RaycastPatchError(f"AST patcher returned unparsable output: {err}") from err
 
 
 def modified_rel_files(ast_summary: dict[str, Any]) -> list[str]:
@@ -772,6 +795,9 @@ def patch_app(opts: PatchOptions) -> PatchResult:
                 ast_summary={"skipped": True, "reason": "already_patched"},
             )
 
+    log(f"Raycast for Windows {version} ({info.architecture})")
+    log(f"  package: {info.install_dir}")
+
     # Fail fast on the running-app guard before spending a minute on the AST preview.
     if not opts.dry_run and target_is_installed and is_app_running():
         names = ", ".join(running_processes())
@@ -779,13 +805,23 @@ def patch_app(opts: PatchOptions) -> PatchResult:
             f"Raycast is currently running ({names}). Quit it completely (including the tray icon) and retry."
         )
 
-    preview = run_ast_patcher(res_dir, opts.locale_dir, dry_run=True)
+    preview = run_ast_patcher(
+        res_dir,
+        opts.locale_dir,
+        dry_run=True,
+        label="[1/4] scanning bundles",
+    )
     rel_files = modified_rel_files(preview)
     if not rel_files:
         raise RaycastPatchError(
             "Nothing to localize: the AST patcher matched 0 strings. "
             "The dictionary may already be applied, or this Raycast build changed its bundle layout."
         )
+    payload_mb = int(preview.get("totalModifiedBytes", 0)) / (1024 * 1024)
+    log(
+        f"      {preview.get('filesScanned', 0)} bundles scanned, "
+        f"{len(rel_files)} to rewrite, {preview.get('totalLocalizedOccurrences', 0)} strings, {payload_mb:.1f} MB"
+    )
 
     if opts.dry_run:
         return PatchResult(
@@ -811,12 +847,16 @@ def patch_app(opts: PatchOptions) -> PatchResult:
             f"Raycast is currently running ({names}). Quit it completely (including the tray icon) and retry."
         )
 
+    log("[2/4] checking write access")
     assert_writable(res_dir, rel_files, take_ownership=opts.take_ownership)
+    log("      ok")
 
+    log(f"[3/4] backing up {len(rel_files)} files to {opts.backup_root}")
     slot, backup_meta = ensure_backup(info.install_dir, version, res_dir, rel_files, opts.backup_root)
+    log(f"      ok ({len(backup_meta.get('files', []))} files)")
 
     try:
-        stats = run_ast_patcher(res_dir, opts.locale_dir, dry_run=False)
+        stats = run_ast_patcher(res_dir, opts.locale_dir, dry_run=False, label="[4/4] applying patch")
         marker_payload = {
             "tool": "raycast-zh",
             "schemaVersion": 2,
@@ -831,7 +871,7 @@ def patch_app(opts: PatchOptions) -> PatchResult:
         }
         write_patch_marker(info.install_dir, marker_payload)
 
-        verify = run_ast_patcher(res_dir, opts.locale_dir, dry_run=True)
+        verify = run_ast_patcher(res_dir, opts.locale_dir, dry_run=True, label="      verifying")
         leftover = int(verify.get("totalLocalizedOccurrences", 0))
         if leftover:
             raise RaycastPatchError(
@@ -873,6 +913,15 @@ def restore_app(app_path: Path | None, backup_root: Path, dry_run: bool = False)
 
     lookup = find_valid_backup(info.install_dir, version, backup_root)
     if lookup is None:
+        direct = backup_slot_for(info.install_dir, version, backup_root)
+        direct_meta = read_backup_meta(direct)
+        if direct_meta is not None:
+            ok, reason = verify_backup(direct, direct_meta)
+            if not ok:
+                raise RaycastPatchError(
+                    f"Backup at {direct} failed integrity verification ({reason}). "
+                    "Reinstall Raycast from the Microsoft Store to get a pristine copy."
+                )
         raise RaycastPatchError(
             f"No complete backup found for Raycast {version} under {backup_root}. "
             "Reinstall Raycast from the Microsoft Store to get a pristine copy."
@@ -890,8 +939,12 @@ def restore_app(app_path: Path | None, backup_root: Path, dry_run: bool = False)
             archived_backup_dir=None,
         )
 
+    log(f"Restoring Raycast for Windows {version}")
+    log(f"  package: {info.install_dir}")
+
     assert_writable(res_dir, [str(item.get("path", "")).replace("\\", "/") for item in files], take_ownership=False)
     restored = restore_files_from_backup(slot, meta, res_dir)
+    log(f"  restored {restored} files from {slot}")
     marker = info.install_dir / PATCH_MARKER_REL
     if marker.is_file():
         marker.unlink()

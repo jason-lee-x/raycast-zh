@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as acorn from './lib/vendor/acorn.mjs';
 
@@ -293,11 +293,16 @@ export function patchSource(code, relPath, localeData) {
     }
   }
 
-  let output = code;
-  for (let i = edits.length - 1; i >= 0; i--) {
-    const edit = edits[i];
-    output = output.slice(0, edit.start) + edit.replacement + output.slice(edit.end);
+  // Build the output in one pass. Splicing the whole source per edit is O(n*m)
+  // and dominates runtime on multi-megabyte bundles with thousands of edits.
+  const chunks = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    chunks.push(code.slice(cursor, edit.start), edit.replacement);
+    cursor = edit.end;
   }
+  chunks.push(code.slice(cursor));
+  const output = chunks.join('');
 
   const astAfter = acorn.parse(output, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
   if (!verifyIsomorphic(astBefore.body, astAfter.body)) {
@@ -316,19 +321,51 @@ export function patchSource(code, relPath, localeData) {
 }
 
 function syntaxCheckEsm(sourceText, relPath) {
-  try {
-    execFileSync(process.execPath, ['--input-type=module', '--check'], {
-      input: sourceText,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch (err) {
-    const stderr = err.stderr ? err.stderr.toString('utf8').trim() : err.message;
-    throw new Error(`Node syntax check failed for ${relPath}: ${stderr}`);
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      process.execPath,
+      ['--input-type=module', '--check'],
+      { maxBuffer: 64 * 1024 * 1024 },
+      (err, _stdout, stderr) => {
+        if (err) {
+          const detail = (stderr && stderr.toString('utf8').trim()) || err.message;
+          reject(new Error(`Node syntax check failed for ${relPath}: ${detail}`));
+        } else {
+          resolve();
+        }
+      }
+    );
+    child.stdin.on('error', () => {});
+    child.stdin.end(sourceText);
+  });
+}
+
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const size = Math.max(1, Math.min(limit, items.length));
+  const runners = Array.from({ length: size }, async () => {
+    while (true) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function report(message) {
+  if (process.stderr.isTTY || process.env.RAYCAST_ZH_PROGRESS === '1') {
+    process.stderr.write(`${message}\n`);
   }
 }
 
-export function patchAppResources(appPath, localeDir, { dryRun = false, resourceSubpath = null } = {}) {
+export async function patchAppResources(
+  appPath,
+  localeDir,
+  { dryRun = false, resourceSubpath = null, jobs = 8, progress = true } = {}
+) {
   const localeData = loadLocaleData(localeDir);
   const subpath = resourceSubpath || localeData.manifest.resourceBundleSubpath;
   const resDir = path.join(appPath, subpath);
@@ -372,24 +409,45 @@ export function patchAppResources(appPath, localeDir, { dryRun = false, resource
   };
 
   const modifiedList = [];
+  const pending = [];
+  let scanned = 0;
 
+  // Phase 1: parse + rewrite in memory (fast, synchronous).
   for (const relPath of targetFiles) {
     const absPath = path.join(resDir, relPath);
     const source = fs.readFileSync(absPath, 'utf8');
     const result = patchSource(source, relPath, localeData);
+    scanned++;
+    if (progress && (scanned % 25 === 0 || scanned === targetFiles.length)) {
+      report(`  parsed ${scanned}/${targetFiles.length} bundles, ${pending.length} changed`);
+    }
     if (!result.changed) continue;
+    pending.push({ relPath, absPath, source, result });
+  }
 
-    stats.astVerified++;
-    syntaxCheckEsm(result.output, relPath);
-    stats.syntaxChecked++;
+  stats.astVerified = pending.length;
+  stats.filesModified = pending.length;
 
+  // Phase 2: syntax-check every rewritten bundle with the real Node parser, in parallel.
+  let checked = 0;
+  await mapLimit(pending, jobs, async (item) => {
+    await syntaxCheckEsm(item.result.output, item.relPath);
+    checked++;
+    if (progress && (checked % 25 === 0 || checked === pending.length)) {
+      report(`  syntax-checked ${checked}/${pending.length} bundles`);
+    }
+  });
+  stats.syntaxChecked = checked;
+
+  // Phase 3: commit to disk (only when not a dry run).
+  for (const item of pending) {
+    const { relPath, absPath, source, result } = item;
     if (!dryRun) {
       const tmpPath = `${absPath}.raycast-zh-tmp-${process.pid}`;
       fs.writeFileSync(tmpPath, result.output, 'utf8');
       fs.renameSync(tmpPath, absPath);
     }
 
-    stats.filesModified++;
     stats.coreStaticHits += result.coreStaticHits;
     stats.coreTemplateHits += result.coreTemplateHits;
     stats.extendedStaticHits += result.extendedStaticHits;
@@ -414,17 +472,19 @@ export function patchAppResources(appPath, localeDir, { dryRun = false, resource
 }
 
 function parseCliArgs(argv) {
-  const args = { app: null, localeDir: null, dryRun: false, json: false, resourceSubpath: null };
+  const args = { app: null, localeDir: null, dryRun: false, json: false, resourceSubpath: null, jobs: 8 };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--app') args.app = argv[++i];
     else if (token === '--locale-dir') args.localeDir = argv[++i];
     else if (token === '--resource-subpath') args.resourceSubpath = argv[++i];
+    else if (token === '--jobs') args.jobs = Math.max(1, Number.parseInt(argv[++i], 10) || 8);
     else if (token === '--dry-run') args.dryRun = true;
     else if (token === '--json') args.json = true;
     else if (token === '-h' || token === '--help') {
       console.log(
-        'Usage: ast_patcher.mjs --app <Raycast.app|RaycastPackageDir> --locale-dir <locales/zh-CN> [--resource-subpath <rel>] [--dry-run] [--json]'
+        'Usage: ast_patcher.mjs --app <Raycast.app|RaycastPackageDir> --locale-dir <locales/zh-CN> ' +
+          '[--resource-subpath <rel>] [--jobs <n>] [--dry-run] [--json]'
       );
       process.exit(0);
     } else {
@@ -441,9 +501,10 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   try {
     const opts = parseCliArgs(process.argv.slice(2));
-    const summary = patchAppResources(path.resolve(opts.app), path.resolve(opts.localeDir), {
+    const summary = await patchAppResources(path.resolve(opts.app), path.resolve(opts.localeDir), {
       dryRun: opts.dryRun,
       resourceSubpath: opts.resourceSubpath,
+      jobs: opts.jobs,
     });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
