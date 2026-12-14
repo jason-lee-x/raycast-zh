@@ -408,7 +408,13 @@ def running_processes() -> list[str]:
 
 
 def is_app_running() -> bool:
-    return bool(running_processes())
+    """True when the Raycast UI process is alive.
+
+    Helper processes (``Raycast.SystemService.exe``, ``Raycast.UIAccess.exe``) are
+    intentionally tolerated: they hold no handles on the JS bundles and are owned
+    by a protected token, so a normal user cannot stop them anyway.
+    """
+    return "raycast.exe" in running_processes()
 
 
 def is_installed_package(install_dir: Path) -> bool:
