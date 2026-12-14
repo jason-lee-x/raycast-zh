@@ -97,7 +97,10 @@ def build_parser() -> argparse.ArgumentParser:
         p_patch.add_argument(
             "--take-ownership",
             action="store_true",
-            help="Take ownership of the frontend/backend folders and grant write access (requires an elevated shell)",
+            help=(
+                "Deprecated, accepted for compatibility: the patcher no longer changes ACLs "
+                "(MSIX access filters make ownership changes useless; writes are handed to SYSTEM instead)"
+            ),
         )
     else:
         p_patch.add_argument(

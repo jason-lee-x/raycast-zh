@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -456,56 +457,144 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
 
 
-def grant_write_access(paths: list[Path]) -> None:
-    """Take ownership of the given directories and grant the current user write access.
+def work_root() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "raycast-zh" / "work"
 
-    Only the directories that actually contain patched files are touched, so the
-    blast radius stays small. Requires an elevated shell.
+
+def run_as_system(commands: str, *, timeout: float = 300.0, log_path: Path | None = None) -> tuple[int, str]:
+    """Run a .cmd script as NT AUTHORITY\\SYSTEM through a one-shot scheduled task.
+
+    MSIX package folders carry a SYSTEM_ACCESS_FILTER_ACE
+    (``XA;...;BU;(WIN://SYSAPPID Contains "<pkg>")``). Any process in
+    ``BUILTIN\\Users`` -- administrators included -- fails that access check
+    unless it carries the package identity, which is why takeown/icacls cannot
+    make the folder writable. SYSTEM is not a member of that group, so it is the
+    only practical identity that can write there.
     """
     if not is_elevated():
         raise RaycastPatchError(
-            "Raycast is installed under C:\\Program Files\\WindowsApps, which is read-only for normal users. "
-            "Re-run this command from an elevated (Administrator) terminal, or pass --take-ownership "
-            "from an elevated shell to grant write access automatically."
+            "Writing into the Raycast package requires SYSTEM-level access. "
+            "Re-run this command from an elevated (Administrator) terminal."
         )
-    user = current_user()
-    for path in paths:
-        if not path.exists():
-            continue
-        own = _run(["takeown", "/f", str(path), "/a"])
-        if own.returncode != 0:
-            detail = (own.stderr or own.stdout).strip()
-            raise RaycastPatchError(f"takeown failed for {path}: {detail}")
-        acl = _run(["icacls", str(path), "/grant", f"{user}:(OI)(CI)F"])
-        if acl.returncode != 0:
-            detail = (acl.stderr or acl.stdout).strip()
-            raise RaycastPatchError(f"icacls failed for {path}: {detail}")
 
+    work = work_root() / f"job-{os.getpid()}-{int(time.time())}"
+    work.mkdir(parents=True, exist_ok=True)
+    script_path = work / "job.cmd"
+    done_path = work / "job.done"
+    effective_log = log_path or (work / "job.log")
 
-def assert_writable(res_dir: Path, rel_files: list[str], *, take_ownership: bool) -> None:
-    frontend = res_dir / "frontend"
-    sample_files = [res_dir / Path(*rel.split("/")) for rel in rel_files[:5]]
-    # res_dir itself must be writable too: the patch marker lives next to frontend/.
-    targets = [res_dir, res_dir / "frontend", res_dir / "backend"]
-    needs_grant = any(path.is_dir() and not is_writable_dir(path) for path in targets)
-    if not needs_grant:
-        for path in sample_files:
-            if path.is_file() and not is_writable_file(path):
-                needs_grant = True
+    body = "@echo off\r\n" + commands.strip("\r\n") + f'\r\necho %ERRORLEVEL%> {_quote(done_path)}\r\n'
+    try:
+        script_path.write_text(body, encoding="ascii")
+    except UnicodeEncodeError as err:
+        raise RaycastPatchError(f"Internal error: non-ASCII path in the SYSTEM job script: {err}") from err
+
+    task_name = f"raycast-zh-{os.getpid()}-{int(time.time())}"
+    created = _run(
+        ["schtasks", "/create", "/tn", task_name, "/tr", str(script_path),
+         "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/rl", "HIGHEST", "/f"]
+    )
+    if created.returncode != 0:
+        detail = (created.stderr or created.stdout).strip()
+        raise RaycastPatchError(
+            f"Could not create the SYSTEM task needed to write into the package folder: {detail}"
+        )
+
+    try:
+        started = _run(["schtasks", "/run", "/tn", task_name])
+        if started.returncode != 0:
+            detail = (started.stderr or started.stdout).strip()
+            raise RaycastPatchError(f"Could not start the SYSTEM task: {detail}")
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if done_path.is_file():
                 break
-    if not needs_grant:
-        return
-    if not take_ownership:
+            time.sleep(0.5)
+        else:
+            raise RaycastPatchError(
+                f"The SYSTEM copy task did not finish within {int(timeout)}s. Nothing was changed."
+            )
+    finally:
+        _run(["schtasks", "/delete", "/tn", task_name, "/f"])
+
+    try:
+        exit_code = int(done_path.read_text(encoding="ascii", errors="ignore").strip() or "-1")
+    except ValueError:
+        exit_code = -1
+    log_text = effective_log.read_text(encoding="utf-8", errors="replace") if effective_log.is_file() else ""
+    shutil.rmtree(work, ignore_errors=True)
+    return exit_code, log_text
+
+
+def _quote(path: Path) -> str:
+    return f'"{path}"'
+
+
+def copy_into_package(staging_res_dir: Path, res_dir: Path, rel_files: list[str]) -> str:
+    """Copy patched files back into the package. Returns 'direct' or 'system'."""
+    errors: list[str] = []
+    for rel in rel_files:
+        src = staging_res_dir / Path(*rel.split("/"))
+        dst = res_dir / Path(*rel.split("/"))
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except PermissionError:
+            errors.append(rel)
+            break
+        except OSError as err:
+            raise RaycastPatchError(f"Failed to write {dst}: {err}") from err
+    if not errors:
+        return "direct"
+
+    log("      package folder is locked down (MSIX access filter) - handing the copy to SYSTEM")
+    work = work_root()
+    work.mkdir(parents=True, exist_ok=True)
+    log_path = work / "job-robocopy.log"
+    if log_path.is_file():
+        log_path.unlink()
+
+    body = (
+        f'robocopy {_quote(staging_res_dir)} {_quote(res_dir)} /IS /IT /S /NJH /NJS /NP /R:1 /W:1'
+        f' > {_quote(log_path)} 2>&1'
+    )
+    code, _ = run_as_system(body, log_path=log_path)
+    detail = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    if log_path.is_file():
+        log_path.unlink()
+    if code >= 8 or code < 0:
+        raise RaycastPatchError(f"robocopy failed inside the SYSTEM task (exit {code}): {detail.strip()[:400]}")
+    return "system"
+
+
+def probe_system_write(res_dir: Path) -> None:
+    """Verify up-front that the SYSTEM hand-off can write into the package folder."""
+    probe_name = f".raycast-zh-probe-{os.getpid()}.txt"
+    work = work_root()
+    work.mkdir(parents=True, exist_ok=True)
+    probe_src = work / probe_name
+    probe_src.write_text("probe", encoding="ascii")
+    target = res_dir / probe_name
+    code_path = work / "job-probe.code"
+    if code_path.is_file():
+        code_path.unlink()
+    body = (
+        f'copy /y {_quote(probe_src)} {_quote(target)} >nul 2>&1\r\n'
+        f'if exist {_quote(target)} (echo 0> {_quote(code_path)}) else (echo 1> {_quote(code_path)})\r\n'
+        f'del /f /q {_quote(target)} >nul 2>&1'
+    )
+    run_as_system(body, timeout=120)
+    ok = code_path.is_file() and code_path.read_text(encoding="ascii", errors="ignore").strip() == "0"
+    if code_path.is_file():
+        code_path.unlink()
+    probe_src.unlink(missing_ok=True)
+    if not ok:
         raise RaycastPatchError(
-            "The Raycast package directory is not writable by the current user "
-            f"({res_dir}). In-place patching needs an elevated shell: run as Administrator "
-            "and add --take-ownership to grant write access to the Raycast resource folders."
-        )
-    grant_write_access(targets)
-    if not is_writable_dir(res_dir) or not is_writable_dir(frontend):
-        raise RaycastPatchError(
-            f"Still not writable after granting access: {res_dir}. "
-            "The package may be protected by a different mechanism (e.g. controlled folder access)."
+            "Even SYSTEM could not write into the Raycast package folder. "
+            "Nothing was changed. Your Raycast build may be protected more aggressively than expected; "
+            "please open an issue with the output of `raycast-zh check --json`."
         )
 
 
@@ -690,6 +779,42 @@ def restore_files_from_backup(slot: Path, meta: dict[str, Any], res_dir: Path) -
     return restored
 
 
+def restore_from_backup_into_package(slot: Path, meta: dict[str, Any], res_dir: Path) -> int:
+    """Restore backed-up files through a staging folder so the MSIX filter is bypassed."""
+    files_root = slot / BACKUP_FILES_DIR
+    staging = Path(tempfile.mkdtemp(prefix="raycast-zh-restore-"))
+    staging_res = staging / RESOURCE_SUBPATH
+    try:
+        rels: list[str] = []
+        for entry in meta.get("files", []):
+            rel = str(entry.get("path", "")).replace("\\", "/")
+            if not rel:
+                continue
+            src = files_root / Path(*rel.split("/"))
+            if not src.is_file():
+                raise RaycastPatchError(f"Backup file missing during restore: {src}")
+            dst = staging_res / Path(*rel.split("/"))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            rels.append(rel)
+        copy_into_package(staging_res, res_dir, rels)
+        return len(rels)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def remove_in_package(path: Path) -> None:
+    """Delete a file inside the package, falling back to a SYSTEM task if the filter blocks us."""
+    try:
+        path.unlink()
+        return
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        pass
+    run_as_system(f'del /f /q {_quote(path)} >nul 2>&1')
+
+
 def read_patch_marker(install_dir: Path) -> dict[str, Any] | None:
     marker = install_dir / PATCH_MARKER_REL
     if not marker.is_file():
@@ -848,15 +973,35 @@ def patch_app(opts: PatchOptions) -> PatchResult:
         )
 
     log("[2/4] checking write access")
-    assert_writable(res_dir, rel_files, take_ownership=opts.take_ownership)
-    log("      ok")
+    if is_writable_dir(res_dir):
+        log("      package folder is writable directly")
+    else:
+        log("      package folder is not writable by this account - probing the SYSTEM hand-off")
+        probe_system_write(res_dir)
+        log("      ok")
 
     log(f"[3/4] backing up {len(rel_files)} files to {opts.backup_root}")
     slot, backup_meta = ensure_backup(info.install_dir, version, res_dir, rel_files, opts.backup_root)
     log(f"      ok ({len(backup_meta.get('files', []))} files)")
 
+    staging_root = Path(tempfile.mkdtemp(prefix="raycast-zh-stage-"))
+    staging_res = staging_root / RESOURCE_SUBPATH
     try:
-        stats = run_ast_patcher(res_dir, opts.locale_dir, dry_run=False, label="[4/4] applying patch")
+        for rel in rel_files:
+            src = res_dir / Path(*rel.split("/"))
+            dst = staging_res / Path(*rel.split("/"))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+        stats = run_ast_patcher(staging_res, opts.locale_dir, dry_run=False, label="[4/4] applying patch")
+        verify = run_ast_patcher(staging_res, opts.locale_dir, dry_run=True, label="      verifying")
+        leftover = int(verify.get("totalLocalizedOccurrences", 0))
+        if leftover:
+            raise RaycastPatchError(
+                f"Post-patch verification failed: {leftover} strings still match the dictionary after patching. "
+                "The package was not modified."
+            )
+
         marker_payload = {
             "tool": "raycast-zh",
             "schemaVersion": 2,
@@ -869,20 +1014,24 @@ def patch_app(opts: PatchOptions) -> PatchResult:
             "filesModified": stats.get("filesModified", 0),
             "backupDir": str(slot),
         }
-        write_patch_marker(info.install_dir, marker_payload)
+        marker_name = PATCH_MARKER_REL.name
+        (staging_res / marker_name).write_text(json.dumps(marker_payload, indent=2) + "\n", encoding="utf-8")
 
-        verify = run_ast_patcher(res_dir, opts.locale_dir, dry_run=True, label="      verifying")
-        leftover = int(verify.get("totalLocalizedOccurrences", 0))
-        if leftover:
-            raise RaycastPatchError(
-                f"Post-patch verification failed: {leftover} strings still match the dictionary after patching."
-            )
+        log(f"      writing {len(rel_files) + 1} files into the package")
+        mode = copy_into_package(staging_res, res_dir, rel_files + [marker_name])
+        log(f"      ok ({mode})")
     except Exception:
-        restore_files_from_backup(slot, backup_meta, res_dir)
-        marker = info.install_dir / PATCH_MARKER_REL
-        if marker.is_file():
-            marker.unlink()
+        if slot.is_dir():
+            log("      rolling back from backup")
+            try:
+                restore_from_backup_into_package(slot, backup_meta, res_dir)
+                remove_in_package(res_dir / PATCH_MARKER_REL)
+                log("      rollback complete")
+            except Exception as rollback_err:  # noqa: BLE001 - surface both failures
+                log(f"      ROLLBACK FAILED: {rollback_err}")
         raise
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
 
     return PatchResult(
         mode="in-place",
@@ -942,12 +1091,9 @@ def restore_app(app_path: Path | None, backup_root: Path, dry_run: bool = False)
     log(f"Restoring Raycast for Windows {version}")
     log(f"  package: {info.install_dir}")
 
-    assert_writable(res_dir, [str(item.get("path", "")).replace("\\", "/") for item in files], take_ownership=False)
-    restored = restore_files_from_backup(slot, meta, res_dir)
+    restored = restore_from_backup_into_package(slot, meta, res_dir)
     log(f"  restored {restored} files from {slot}")
-    marker = info.install_dir / PATCH_MARKER_REL
-    if marker.is_file():
-        marker.unlink()
+    remove_in_package(info.install_dir / PATCH_MARKER_REL)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     archived = slot.with_name(f"{slot.name}.restored.{timestamp}.{os.getpid()}")

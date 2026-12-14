@@ -26,11 +26,31 @@ Measured on `2.16.2.0` (x64): 260 JS bundles scanned, **156 files modified, 29,1
 | | macOS | Windows |
 |---|---|---|
 | Install location | `/Applications/Raycast.app` | `C:\Program Files\WindowsApps\Raycast.Raycast_*` |
-| Write access | user-writable | `TrustedInstaller`-owned, read-only for users |
+| Write access | user-writable | locked by an **MSIX access filter** (see below) |
 | Code signature | re-signed inside-out after patching (`codesign`) | **nothing to re-sign** — `AppxBlockMap.xml` is only verified during install/update |
 | URL schemes | 4 (`raycast`, `raycast-x`, `com.raycast`, `com.raycast-x`) | 2 (`raycast`, `com.raycast`) |
 | Backup | whole `.app` bundle | only the files that get rewritten (~34 MB) |
 | Updates | must rebuild the copy after each Raycast update | Store/App Installer updates overwrite the patched files |
+
+### Why `takeown` + `icacls` does not work here
+
+The package folder carries a conditional ACE:
+
+```
+(XA;OICIID;0x1200a9;;;BU;(WIN://SYSAPPID Contains "Raycast.Raycast_qypenmj9wpt2a"))
+```
+
+`XA` is a **SYSTEM_ACCESS_FILTER_ACE**. When the condition is false — i.e. the
+calling process is a member of `BUILTIN\Users` and does not carry the package
+identity — the access check **fails outright**, no matter how many `FullControl`
+ACEs you add to the DACL. Administrators are members of `Users`, so an elevated
+PowerShell is blocked too. That is why this tool never touches ACLs.
+
+Instead it patches a **staging copy** in `%LOCALAPPDATA%\raycast-zh\work`, and
+copies the result into the package through a one-shot **scheduled task running as
+`NT AUTHORITY\SYSTEM`** (SYSTEM is not a member of `Users`, so the filter does
+not apply). The task is created, run, and deleted within a few seconds, and its
+name is `raycast-zh-<pid>-<timestamp>`.
 
 ## Requirements
 
@@ -59,12 +79,12 @@ All commands are run from the repository root.
 .\scripts\install.ps1 -Elevate -Restore
 ```
 
-`-Elevate` relaunches the script with an Administrator token (one UAC prompt). The elevated run passes `--take-ownership`, which runs `takeown` + `icacls` on three folders only — `Raycast\`, `Raycast\frontend\`, `Raycast\backend\` — and grants the current user write access. Nothing else in the package is touched.
+`-Elevate` relaunches the script with an Administrator token (one UAC prompt). The patch itself runs in ~1 minute: scan, back up, patch a staging copy, verify, then hand the copy-back to SYSTEM.
 
-Equivalent raw commands:
+Equivalent raw commands (from an elevated terminal):
 
 ```powershell
-py -3 scripts\cli.py patch --take-ownership      # elevated
+py -3 scripts\cli.py patch          # ~60s
 py -3 scripts\cli.py patch --dry-run
 py -3 scripts\cli.py restore --dry-run
 py -3 scripts\cli.py check --json
@@ -79,14 +99,14 @@ Useful options: `--app <package dir>` to target a specific install (e.g. a throw
 3. Refuse to run if the version is unsupported or Raycast is running.
 4. Dry-run the AST patcher to get the exact list of files that will change.
 5. Copy **only those files** into the backup slot with per-file SHA-256.
-6. Rewrite the bundles (`tmp` file + atomic rename per file).
-7. Write `Raycast\.raycast-zh-patch.json`.
-8. Re-run the AST patcher in dry-run: it must now report **0** matches. If anything still matches, the patch is rolled back from the backup automatically.
+6. Copy them into a staging folder, rewrite them there, and verify that a second pass matches **0** strings.
+7. Hand the staged files plus `.raycast-zh-patch.json` to a SYSTEM task that robocopies them into the package.
+8. If anything fails before step 7, the package is untouched. If step 7 fails, the backup is restored the same way.
 
 ## Risks you should know about
 
 - **Store updates revert the patch.** Raycast for Windows auto-updates; a new version replaces the bundles. Run `check`, then `patch --force` again after each update. The old backup is kept per version, so nothing is lost.
-- **ACL changes persist.** `--take-ownership` leaves your user with write access to the three resource folders. Reinstalling Raycast restores the original ACLs.
+- **No ACLs are modified.** Only the specific patched files are written; ownership and permissions stay as shipped. A temporary scheduled task named `raycast-zh-*` exists for a few seconds during the patch.
 - **`AppxBlockMap.xml` no longer matches the files on disk.** Windows does not verify it at launch, but Store *Repair*/*Reset* will re-download the package and discard the patch.
 - **The WPF shell stays English.** Tray menu, native context menus and native dialogs live in `Raycast.dll`; localizing those would require decompiling and re-signing the .NET assembly. Not attempted.
 - **WebView2 caches compiled JS.** If the UI still shows English after patching, close Raycast fully and clear `%LOCALAPPDATA%\Raycast\` cache, or just restart the app.
@@ -96,7 +116,7 @@ Useful options: `--app <package dir>` to target a specific install (e.g. a throw
 The patch is file-level and reversible:
 
 ```powershell
-py -3 scripts\cli.py restore --take-ownership   # from an elevated shell
+py -3 scripts\cli.py restore     # from an elevated terminal
 ```
 
 If no backup exists (e.g. the backup folder was deleted), reinstall Raycast from the Microsoft Store — that always yields a pristine package:

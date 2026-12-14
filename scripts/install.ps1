@@ -78,7 +78,9 @@ $cliArgs = @($CliPath, $command)
 if ($command -ne 'check' -and -not $Restore) {
     if ($DryRun) { $cliArgs += '--dry-run' }
     if ($Force) { $cliArgs += '--force' }
-    if (Test-Admin) { $cliArgs += '--take-ownership' }
+    if (-not (Test-Admin)) {
+        Write-Host 'Note: writing into the package needs an elevated shell; use -Elevate if this fails.' -ForegroundColor DarkYellow
+    }
 }
 if ($Restore -and $DryRun) { $cliArgs += '--dry-run' }
 if ($App) { $cliArgs += @('--app', $App) }
