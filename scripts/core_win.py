@@ -484,7 +484,7 @@ def run_as_system(commands: str, *, timeout: float = 300.0, log_path: Path | Non
     done_path = work / "job.done"
     effective_log = log_path or (work / "job.log")
 
-    body = "@echo off\r\n" + commands.strip("\r\n") + f'\r\necho %ERRORLEVEL%> {_quote(done_path)}\r\n'
+    body = "@echo off\r\n" + commands.strip("\r\n") + f'\r\necho %ERRORLEVEL% > {_quote(done_path)}\r\n'
     try:
         script_path.write_text(body, encoding="ascii")
     except UnicodeEncodeError as err:
@@ -493,7 +493,7 @@ def run_as_system(commands: str, *, timeout: float = 300.0, log_path: Path | Non
     task_name = f"raycast-zh-{os.getpid()}-{int(time.time())}"
     created = _run(
         ["schtasks", "/create", "/tn", task_name, "/tr", str(script_path),
-         "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/rl", "HIGHEST", "/f"]
+         "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"]
     )
     if created.returncode != 0:
         detail = (created.stderr or created.stdout).strip()
@@ -582,7 +582,7 @@ def probe_system_write(res_dir: Path) -> None:
         code_path.unlink()
     body = (
         f'copy /y {_quote(probe_src)} {_quote(target)} >nul 2>&1\r\n'
-        f'if exist {_quote(target)} (echo 0> {_quote(code_path)}) else (echo 1> {_quote(code_path)})\r\n'
+        f'if exist {_quote(target)} (echo 0 > {_quote(code_path)}) else (echo 1 > {_quote(code_path)})\r\n'
         f'del /f /q {_quote(target)} >nul 2>&1'
     )
     run_as_system(body, timeout=120)
