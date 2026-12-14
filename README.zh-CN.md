@@ -31,7 +31,7 @@
 
 ## raycast-zh 是什么
 
-raycast-zh 是一款非官方的开源简体中文补丁。它在你的 Mac 上为已安装的 Raycast 汉化搜索、命令、设置和扩展商店等界面。仓库只提供补丁工具和词典，需自备官方应用。
+raycast-zh 是一款非官方的开源简体中文补丁。它在你的电脑上为已安装的 Raycast（macOS 与 Windows）汉化搜索、命令、设置和扩展商店等界面。仓库只提供补丁工具和词典，需自备官方应用。
 
 ## 为什么用 raycast-zh
 
@@ -44,6 +44,20 @@ raycast-zh 是一款非官方的开源简体中文补丁。它在你的 Mac 上�
 - **先看能翻译多少。** 预览命令会列出匹配的界面文字数量和涉及的文件数，应用保持原样。
 - **保留官方原版。** 可以另建一个有独立应用标识的中文副本，也可以先备份再原位汉化。
 - **检查扩展登录回调。** 工具在汉化前和重签后逐项核对 Raycast 的四个网址协议，缺少任一项就停止安装。
+- **Windows 复用同一套词典。** Raycast 两端共用同一份 React 前端和 Node 后端，因此 Windows 补丁直接复用 `locales/zh-CN`（2.16.2.0 上实测 156 个 bundle、29,174 处命中）。
+
+## Raycast for Windows
+
+Windows 版（MSIX 安装包）走同一套命令行，原位汉化：
+
+```powershell
+.\scripts\install.ps1 -CheckOnly    # 查看版本、协议注册、写权限
+.\scripts\install.ps1 -DryRun       # 只预览，不落盘
+.\scripts\install.ps1 -Elevate      # 退出 Raycast 后原位汉化（会弹 UAC）
+.\scripts\install.ps1 -Elevate -Restore
+```
+
+Windows 没有需要重签的代码签名，但安装目录在 `C:\Program Files\WindowsApps` 下，所以必须用管理员权限运行，并只对三个资源目录授予写权限。备份是文件级的（约 34 MB），商店更新会覆盖补丁。完整说明、风险与恢复方式见 [docs/WINDOWS.md](docs/WINDOWS.md)。
 
 ## 怎么用
 

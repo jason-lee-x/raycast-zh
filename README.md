@@ -31,7 +31,7 @@ Use https://github.com/JosssphZhou/raycast-zh to make a separate Chinese copy of
 
 ## What raycast-zh is
 
-raycast-zh is an unofficial, open-source Simplified Chinese patch for Raycast on macOS. It translates search, commands, settings, and the extension store locally on your Mac. You supply the official app.
+raycast-zh is an unofficial, open-source Simplified Chinese patch for Raycast on macOS **and Windows**. It translates search, commands, settings, and the extension store locally on your machine. You supply the official app.
 
 ## Why raycast-zh
 
@@ -44,6 +44,20 @@ raycast-zh is an unofficial, open-source Simplified Chinese patch for Raycast on
 - **Preview the translations.** Use `--dry-run` to see how many strings match the dictionary before you change anything.
 - **Keep the original app.** Create a separate Chinese copy with its own bundle ID, or patch in place with a backup.
 - **Check extension sign-in links.** The patcher checks all four Raycast URL schemes before patching and again after signing.
+- **Windows uses the same dictionary.** Raycast ships one React frontend and one Node backend on both platforms, so the Windows patcher reuses the identical `locales/zh-CN` data (29,174 strings across 156 bundles on `2.16.2.0`).
+
+## Raycast for Windows
+
+In-place patching of the MSIX build is supported through the same CLI:
+
+```powershell
+.\scripts\install.ps1 -CheckOnly    # inspect version, protocols, write access
+.\scripts\install.ps1 -DryRun       # preview, no disk changes
+.\scripts\install.ps1 -Elevate      # quit Raycast, then patch in place (UAC)
+.\scripts\install.ps1 -Elevate -Restore
+```
+
+Windows has no code signature to re-sign, but the package lives under `C:\Program Files\WindowsApps`, so the patch needs an elevated shell and grants write access to three resource folders. Backups are file-level (~34 MB) and Store updates revert the patch. Full details, risks and recovery: [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## How to use
 

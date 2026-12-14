@@ -328,9 +328,10 @@ function syntaxCheckEsm(sourceText, relPath) {
   }
 }
 
-export function patchAppResources(appPath, localeDir, { dryRun = false } = {}) {
+export function patchAppResources(appPath, localeDir, { dryRun = false, resourceSubpath = null } = {}) {
   const localeData = loadLocaleData(localeDir);
-  const resDir = path.join(appPath, localeData.manifest.resourceBundleSubpath);
+  const subpath = resourceSubpath || localeData.manifest.resourceBundleSubpath;
+  const resDir = path.join(appPath, subpath);
   if (!fs.existsSync(resDir) || !fs.statSync(resDir).isDirectory()) {
     throw new Error(`Raycast resource bundle directory not found: ${resDir}`);
   }
@@ -355,6 +356,7 @@ export function patchAppResources(appPath, localeDir, { dryRun = false } = {}) {
   const stats = {
     dryRun,
     locale: localeData.manifest.locale,
+    resourceSubpath: subpath,
     filesScanned: targetFiles.length,
     filesModified: 0,
     astVerified: 0,
@@ -364,6 +366,8 @@ export function patchAppResources(appPath, localeDir, { dryRun = false } = {}) {
     extendedStaticHits: 0,
     extendedTemplateHits: 0,
     totalLocalizedOccurrences: 0,
+    totalModifiedBytes: 0,
+    modifiedFiles: [],
     topModifiedFiles: [],
   };
 
@@ -392,6 +396,7 @@ export function patchAppResources(appPath, localeDir, { dryRun = false } = {}) {
     stats.extendedTemplateHits += result.extendedTemplateHits;
     modifiedList.push({
       file: relPath,
+      bytes: Buffer.byteLength(source, 'utf8'),
       coreStatic: result.coreStaticHits,
       coreTemplate: result.coreTemplateHits,
       extendedStatic: result.extendedStaticHits,
@@ -402,20 +407,25 @@ export function patchAppResources(appPath, localeDir, { dryRun = false } = {}) {
 
   stats.totalLocalizedOccurrences =
     stats.coreStaticHits + stats.coreTemplateHits + stats.extendedStaticHits + stats.extendedTemplateHits;
-  stats.topModifiedFiles = modifiedList.sort((a, b) => b.totalEdits - a.totalEdits).slice(0, 15);
+  stats.modifiedFiles = modifiedList;
+  stats.totalModifiedBytes = modifiedList.reduce((sum, item) => sum + item.bytes, 0);
+  stats.topModifiedFiles = [...modifiedList].sort((a, b) => b.totalEdits - a.totalEdits).slice(0, 15);
   return stats;
 }
 
 function parseCliArgs(argv) {
-  const args = { app: null, localeDir: null, dryRun: false, json: false };
+  const args = { app: null, localeDir: null, dryRun: false, json: false, resourceSubpath: null };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--app') args.app = argv[++i];
     else if (token === '--locale-dir') args.localeDir = argv[++i];
+    else if (token === '--resource-subpath') args.resourceSubpath = argv[++i];
     else if (token === '--dry-run') args.dryRun = true;
     else if (token === '--json') args.json = true;
     else if (token === '-h' || token === '--help') {
-      console.log('Usage: ast_patcher.mjs --app <Raycast.app> --locale-dir <locales/zh-CN> [--dry-run] [--json]');
+      console.log(
+        'Usage: ast_patcher.mjs --app <Raycast.app|RaycastPackageDir> --locale-dir <locales/zh-CN> [--resource-subpath <rel>] [--dry-run] [--json]'
+      );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${token}`);
@@ -433,6 +443,7 @@ if (isMain) {
     const opts = parseCliArgs(process.argv.slice(2));
     const summary = patchAppResources(path.resolve(opts.app), path.resolve(opts.localeDir), {
       dryRun: opts.dryRun,
+      resourceSubpath: opts.resourceSubpath,
     });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
