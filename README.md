@@ -48,16 +48,18 @@ raycast-zh is an unofficial, open-source Simplified Chinese patch for Raycast on
 
 ## Raycast for Windows
 
-In-place patching of the MSIX build is supported through the same CLI:
+The MSIX build cannot be patched in place: its package folder carries a `SYSTEM_ACCESS_FILTER_ACE` that fails the access check for every process without the package identity — `takeown`, `icacls`, `robocopy /B` and even a SYSTEM scheduled task are all refused — and `PackageIntegrity` re-verifies the payload at launch. Raycast also refuses to start without package identity, so a portable copy does not work either.
+
+So `repack` builds a second package instead: copy the payload to `%LOCALAPPDATA%`, localize it there, rewrite the manifest with a new identity, and register it as a development package. The Store build stays untouched.
 
 ```powershell
-.\scripts\install.ps1 -CheckOnly    # inspect version, protocols, write access
-.\scripts\install.ps1 -DryRun       # preview, no disk changes
-.\scripts\install.ps1 -Elevate      # quit Raycast, then patch in place (UAC)
-.\scripts\install.ps1 -Elevate -Restore
+py -3 scripts\cli.py check               # inspect version, protocols, existing repack
+py -3 scripts\cli.py repack --dry-run    # preview, no disk changes
+py -3 scripts\cli.py repack              # build + register (~90s, no admin needed)
+py -3 scripts\cli.py unrepack --purge    # complete rollback
 ```
 
-Windows has no code signature to re-sign, but the package lives under `C:\Program Files\WindowsApps`, so the patch needs an elevated shell and grants write access to three resource folders. Backups are file-level (~34 MB) and Store updates revert the patch. Full details, risks and recovery: [docs/WINDOWS.md](docs/WINDOWS.md).
+Developer Mode must be on. No certificate and no administrator rights are involved. The copy lives at `%LOCALAPPDATA%\raycast-zh\repack` and shares `%LOCALAPPDATA%\Raycast` with the Store build, so settings and extensions carry over. Full details, caveats and recovery: [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## How to use
 

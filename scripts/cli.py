@@ -25,6 +25,15 @@ if IS_WINDOWS:
         patch_app,
         restore_app,
     )
+    from core_win_repack import (
+        DEFAULT_DISPLAY_NAME,
+        DEFAULT_IDENTITY,
+        RepackOptions,
+        default_repack_dir,
+        repack_app,
+        repack_status,
+        unrepack_app,
+    )
 else:
     from core import (
         DEFAULT_APP_PATH,
@@ -147,6 +156,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_restore = sub.add_parser("restore", help=restore_help)
     _add_common_args(p_restore)
     p_restore.add_argument("--dry-run", action="store_true", help="Verify backup and preview restore without modifying files")
+
+    if IS_WINDOWS:
+        p_repack = sub.add_parser(
+            "repack",
+            help=(
+                "Build a separate localized copy of Raycast as its own MSIX package "
+                "(in-place patching is blocked by the MSIX access filter)"
+            ),
+        )
+        _add_common_args(p_repack)
+        p_repack.add_argument(
+            "--target-dir",
+            type=Path,
+            default=default_repack_dir(),
+            help=f"Where to build the localized copy (default: {default_repack_dir()})",
+        )
+        p_repack.add_argument(
+            "--identity",
+            default=DEFAULT_IDENTITY,
+            help=f"Package identity for the copy (default: {DEFAULT_IDENTITY})",
+        )
+        p_repack.add_argument(
+            "--display-name",
+            default=DEFAULT_DISPLAY_NAME,
+            help=f"Name shown in the Start menu (default: {DEFAULT_DISPLAY_NAME})",
+        )
+        p_repack.add_argument(
+            "--publisher",
+            default=None,
+            help="Override the manifest Publisher (default: keep the original DN)",
+        )
+        p_repack.add_argument(
+            "--takeover-protocols",
+            action="store_true",
+            help=(
+                "Register raycast:// and com.raycast instead of the -zh variants, so deep links "
+                "and extension OAuth callbacks reach the localized copy instead of the Store build"
+            ),
+        )
+        p_repack.add_argument(
+            "--disable-updater",
+            action="store_true",
+            help="Neutralize the bundled Store-update script so it cannot reinstall the English build",
+        )
+        p_repack.add_argument(
+            "--no-register",
+            action="store_true",
+            help="Build the folder but do not register the package",
+        )
+        p_repack.add_argument(
+            "--allow-unsupported-version",
+            action="store_true",
+            help="Allow repacking a Raycast version not listed in manifest.json",
+        )
+        p_repack.add_argument("--dry-run", action="store_true", help="Report what would be localized, change nothing")
+        p_repack.add_argument("--force", action="store_true", help="Rebuild the copy from the source package")
+
+        p_unrepack = sub.add_parser("unrepack", help="Remove the repacked package registration")
+        p_unrepack.add_argument("--identity", default=DEFAULT_IDENTITY, help="Package identity to remove")
+        p_unrepack.add_argument("--target-dir", type=Path, default=default_repack_dir(), help="Folder holding the copy")
+        p_unrepack.add_argument("--purge", action="store_true", help="Also delete the copied folder")
+        p_unrepack.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
     return parser
 
@@ -284,6 +355,43 @@ print_patch = _print_patch_windows if IS_WINDOWS else _print_patch_macos
 print_restore = _print_restore_windows if IS_WINDOWS else _print_restore_macos
 
 
+def _print_repack(result: object) -> None:
+    data = dataclasses.asdict(result)
+    if data["already_built"]:
+        state = "registered" if data["registered"] else "built, not registered"
+        print(f"Already repacked ({data['version']}): {data['target_dir']} - {state}. Use --force to rebuild.")
+        return
+    prefix = "[dry-run] " if data["dry_run"] else ""
+    print(f"{prefix}Mode:           repack")
+    print(f"{prefix}Source:         {data['source_app']}")
+    print(f"{prefix}Target:         {data['target_dir']}")
+    print(f"{prefix}Version:        {data['version']}")
+    print(f"{prefix}Identity:       {data['identity_name']}")
+    if data["files_copied"]:
+        print(f"{prefix}Payload:        {data['files_copied']} files copied")
+    print(f"{prefix}Localized:      {data['localized_occurrences']} UI strings across {data['files_modified']} files")
+    if data["protocols"]:
+        print(f"{prefix}Protocols:      {', '.join(data['protocols'])}")
+    print(f"{prefix}Registered:     {'yes' if data['registered'] else 'no'}")
+    if data["package_family_name"]:
+        print(f"{prefix}Launch:         shell:AppsFolder\\{data['package_family_name']}!Raycast")
+    if not data["dry_run"]:
+        print(f"{prefix}Manifest:       {data['manifest_path']}")
+        print(f"{prefix}Uninstall:      raycast-zh unrepack --purge")
+
+
+def _print_unrepack(result: dict) -> None:
+    prefix = "[dry-run] " if result["dry_run"] else ""
+    state = "registered" if result["was_registered"] else "not registered"
+    print(f"{prefix}Identity:       {result['identity_name']} ({state})")
+    if result["removed"]:
+        print(f"{prefix}Removed:        package registration")
+    if result["purged"]:
+        print(f"{prefix}Purged:         {result['target_dir']}")
+    if not result["dry_run"] and not result["removed"] and not result["purged"]:
+        print(f"{prefix}Nothing to do.")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -295,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(dataclasses.asdict(status), ensure_ascii=False, indent=2))
             else:
                 print_check(status)
+                if IS_WINDOWS:
+                    info = repack_status(DEFAULT_IDENTITY, default_repack_dir())
+                    state = "registered" if info.registered else ("built, not registered" if info.target_exists else "none")
+                    print(f"Repack:         {state} ({info.identity_name})")
             return 0
 
         if args.command == "patch":
@@ -335,6 +447,38 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(dataclasses.asdict(result), ensure_ascii=False, indent=2))
             else:
                 print_restore(result)
+            return 0
+
+        if args.command == "repack":
+            opts = RepackOptions(
+                app_path=args.app,
+                locale_dir=args.locale_dir,
+                target_dir=args.target_dir,
+                identity_name=args.identity,
+                publisher=args.publisher,
+                display_name=args.display_name,
+                takeover_protocols=args.takeover_protocols,
+                disable_updater=args.disable_updater,
+                register=not args.no_register,
+                dry_run=args.dry_run,
+                force=args.force,
+                allow_unsupported_version=args.allow_unsupported_version,
+            )
+            result = repack_app(opts)
+            if args.json:
+                print(json.dumps(dataclasses.asdict(result), ensure_ascii=False, indent=2))
+            else:
+                _print_repack(result)
+            return 0
+
+        if args.command == "unrepack":
+            outcome = unrepack_app(
+                args.identity, args.target_dir, purge=args.purge, dry_run=False
+            )
+            if args.json:
+                print(json.dumps(outcome, ensure_ascii=False, indent=2))
+            else:
+                _print_unrepack(outcome)
             return 0
 
         parser.error(f"Unknown command: {args.command}")

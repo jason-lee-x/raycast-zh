@@ -48,16 +48,18 @@ raycast-zh 是一款非官方的开源简体中文补丁。它在你的电脑上
 
 ## Raycast for Windows
 
-Windows 版（MSIX 安装包）走同一套命令行，原位汉化：
+MSIX 安装包**无法**原位汉化：包目录上挂着 `SYSTEM_ACCESS_FILTER_ACE`，任何不带包身份的进程（包括管理员）访问检查直接失败——`takeown`、`icacls`、`robocopy /B`、SYSTEM 计划任务全部被拒；清单里还有 `PackageIntegrity` 强制校验内容。Raycast 本身也必须有包身份才能启动，所以复制成便携版同样走不通。
+
+因此改用 `repack`：复制一份到 `%LOCALAPPDATA%` 就地汉化，重写清单换成新的包身份，再以开发包形式注册。商店版一个字节都不动。
 
 ```powershell
-.\scripts\install.ps1 -CheckOnly    # 查看版本、协议注册、写权限
-.\scripts\install.ps1 -DryRun       # 只预览，不落盘
-.\scripts\install.ps1 -Elevate      # 退出 Raycast 后原位汉化（会弹 UAC）
-.\scripts\install.ps1 -Elevate -Restore
+py -3 scripts\cli.py check               # 查看版本、协议、已有的中文副本
+py -3 scripts\cli.py repack --dry-run    # 只预览，不落盘
+py -3 scripts\cli.py repack              # 构建并注册（约 90 秒，不需要管理员）
+py -3 scripts\cli.py unrepack --purge    # 彻底回滚
 ```
 
-Windows 没有需要重签的代码签名，但安装目录在 `C:\Program Files\WindowsApps` 下，所以必须用管理员权限运行，并只对三个资源目录授予写权限。备份是文件级的（约 34 MB），商店更新会覆盖补丁。完整说明、风险与恢复方式见 [docs/WINDOWS.md](docs/WINDOWS.md)。
+需要开启开发者模式；不需要证书，也不需要管理员权限。副本位于 `%LOCALAPPDATA%\raycast-zh\repack`，与商店版共用 `%LOCALAPPDATA%\Raycast`，所以设置和扩展不会丢。完整说明、注意事项与恢复方式见 [docs/WINDOWS.md](docs/WINDOWS.md)。
 
 ## 怎么用
 

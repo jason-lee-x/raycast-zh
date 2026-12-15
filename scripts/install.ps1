@@ -1,11 +1,21 @@
 <#
 .SYNOPSIS
-    Windows installer / one-shot patcher for raycast-zh (Raycast for Windows, zh-CN).
+    Windows installer for raycast-zh (Raycast for Windows, zh-CN).
 
 .DESCRIPTION
-    Wraps scripts/cli.py for Windows users. In-place patching writes into
-    C:\Program Files\WindowsApps, which requires an elevated shell, so this
-    script can relaunch itself with -Elevate.
+    Wraps scripts/cli.py for Windows users.
+
+    The default action is `repack`: it builds a localized copy of Raycast as its
+    own MSIX package under %LOCALAPPDATA%. That needs no administrator rights and
+    leaves the Store build untouched, because the installed package cannot be
+    written to at all (it carries an MSIX access filter that rejects every
+    process without the package identity).
+
+    -Patch runs the legacy in-place patcher, which needs an elevated shell and is
+    expected to fail on current Raycast builds. It is kept for older versions.
+
+.EXAMPLE
+    .\scripts\install.ps1
 
 .EXAMPLE
     .\scripts\install.ps1 -CheckOnly
@@ -14,19 +24,29 @@
     .\scripts\install.ps1 -DryRun
 
 .EXAMPLE
-    .\scripts\install.ps1 -Elevate -Force
+    .\scripts\install.ps1 -Force -DisableUpdater
 
 .EXAMPLE
-    .\scripts\install.ps1 -Elevate -BackupDir D:\raycast-zh-backups
+    .\scripts\install.ps1 -Unrepack -Purge
+
+.EXAMPLE
+    .\scripts\install.ps1 -Patch -Elevate -Force
 #>
 [CmdletBinding()]
 param(
     [switch]$CheckOnly,
     [switch]$DryRun,
     [switch]$Force,
+    [switch]$Unrepack,
+    [switch]$Purge,
+    [switch]$Patch,
     [switch]$Restore,
     [switch]$Elevate,
+    [switch]$TakeoverProtocols,
+    [switch]$DisableUpdater,
+    [switch]$NoRegister,
     [string]$App,
+    [string]$TargetDir,
     [string]$BackupDir,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Rest
@@ -47,12 +67,18 @@ function Test-Admin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+$switches = @(
+    'CheckOnly', 'DryRun', 'Force', 'Unrepack', 'Purge', 'Patch', 'Restore',
+    'Elevate', 'TakeoverProtocols', 'DisableUpdater', 'NoRegister'
+)
+
 if ($Elevate -and -not (Test-Admin)) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
-    foreach ($flag in @('CheckOnly', 'DryRun', 'Force', 'Restore', 'Elevate')) {
+    foreach ($flag in $switches) {
         if ((Get-Variable -Name $flag -ValueOnly)) { $argList += "-$flag" }
     }
     if ($App) { $argList += @('-App', "`"$App`"") }
+    if ($TargetDir) { $argList += @('-TargetDir', "`"$TargetDir`"") }
     if ($BackupDir) { $argList += @('-BackupDir', "`"$BackupDir`"") }
     if ($Rest) { $argList += $Rest }
 
@@ -72,19 +98,48 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     throw 'Node.js is required on PATH (https://nodejs.org/).'
 }
 
-$command = if ($CheckOnly) { 'check' } elseif ($Restore) { 'restore' } else { 'patch' }
+$command =
+    if ($CheckOnly) { 'check' }
+    elseif ($Unrepack) { 'unrepack' }
+    elseif ($Restore) { 'restore' }
+    elseif ($Patch) { 'patch' }
+    else { 'repack' }
+
 $cliArgs = @($CliPath, $command)
 
-if ($command -ne 'check' -and -not $Restore) {
-    if ($DryRun) { $cliArgs += '--dry-run' }
-    if ($Force) { $cliArgs += '--force' }
-    if (-not (Test-Admin)) {
-        Write-Host 'Note: writing into the package needs an elevated shell; use -Elevate if this fails.' -ForegroundColor DarkYellow
+switch ($command) {
+    'check' {
+        if ($App) { $cliArgs += @('--app', $App) }
+    }
+    'repack' {
+        if ($DryRun) { $cliArgs += '--dry-run' }
+        if ($Force) { $cliArgs += '--force' }
+        if ($TakeoverProtocols) { $cliArgs += '--takeover-protocols' }
+        if ($DisableUpdater) { $cliArgs += '--disable-updater' }
+        if ($NoRegister) { $cliArgs += '--no-register' }
+        if ($TargetDir) { $cliArgs += @('--target-dir', $TargetDir) }
+        if ($App) { $cliArgs += @('--app', $App) }
+    }
+    'unrepack' {
+        if ($Purge) { $cliArgs += '--purge' }
+        if ($TargetDir) { $cliArgs += @('--target-dir', $TargetDir) }
+    }
+    'patch' {
+        if ($DryRun) { $cliArgs += '--dry-run' }
+        if ($Force) { $cliArgs += '--force' }
+        if ($App) { $cliArgs += @('--app', $App) }
+        if ($BackupDir) { $cliArgs += @('--backup-dir', $BackupDir) }
+        if (-not (Test-Admin)) {
+            Write-Host 'Note: in-place patching needs an elevated shell; use -Elevate. It is expected to fail on current Raycast builds - prefer repack.' -ForegroundColor DarkYellow
+        }
+    }
+    'restore' {
+        if ($DryRun) { $cliArgs += '--dry-run' }
+        if ($App) { $cliArgs += @('--app', $App) }
+        if ($BackupDir) { $cliArgs += @('--backup-dir', $BackupDir) }
     }
 }
-if ($Restore -and $DryRun) { $cliArgs += '--dry-run' }
-if ($App) { $cliArgs += @('--app', $App) }
-if ($BackupDir) { $cliArgs += @('--backup-dir', $BackupDir) }
+
 if ($Rest) { $cliArgs += $Rest }
 
 Write-Host ("raycast-zh {0}" -f $command) -ForegroundColor Cyan
